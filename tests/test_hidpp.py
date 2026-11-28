@@ -32,6 +32,10 @@ class FakeHeadset:
 
     def __init__(self, online: bool = True, features: list[int] | None = None):
         self.online = online
+        # False: the receiver answers, but has no radio link with the headset (headset switched
+        # off). The real PRO X receiver then keeps answering pings and its own features, and
+        # returns LOGITECH_INTERNAL for everything that lives in the headset.
+        self.linked = True
         self.features = list(features or FEATURES)
         self.auto_off = 30
         self.leds: list[bytes] = []
@@ -63,6 +67,8 @@ class FakeHeadset:
         if idx >= len(self.features):
             return self._error(req, 6)
         fid = self.features[idx]
+        if not self.linked and fid >= 0x1000:
+            return self._error(req, 5)
         if fid == 0x0000:
             if fn == 0:
                 want = int.from_bytes(p[0:2], "big")

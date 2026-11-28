@@ -98,6 +98,63 @@ class ServiceTests(unittest.TestCase):
                 svc.join(2)
 
 
+class NoLinkTests(unittest.TestCase):
+    """The real receiver keeps answering when the headset is off: pings work, headset features
+    return LOGITECH_INTERNAL."""
+
+    def _service(self, fake, rec):
+        opener = lambda info, on_notification=None, sw_id=0x0A: Headset(  # noqa: E731
+            info, Hidpp20Device(fake, on_notification=on_notification, sw_id=sw_id))
+        patches = [
+            mock.patch.object(service_mod, "CACHE_DIR", Path(tempfile.mkdtemp())),
+            mock.patch.object(service_mod, "find_receivers", return_value=[INFO]),
+            mock.patch.object(service_mod.Headset, "open", side_effect=opener),
+            mock.patch.object(service_mod, "charge_cable_connected", return_value=False),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        svc = HeadsetService(rec, battery_interval=0.05)
+        svc.OFFLINE_PROBE_INTERVAL = 0.02
+        svc.KEEPALIVE_INTERVAL = 0.05
+        svc.BATTERY_RETRY = 0.02
+        self.addCleanup(lambda: (svc.stop(), svc.join(2)))
+        return svc
+
+    def test_headset_off_at_start_is_quiet_and_connects_later(self):
+        fake, rec = FakeHeadset(), Recorder()
+        fake.linked = False
+        svc = self._service(fake, rec)
+        with self.assertNoLogs("openheadset.service", level="WARNING"):
+            svc.start()
+            self.assertTrue(rec.wait(lambda: rec.states and rec.states[-1] is LinkState.HEADSET_OFF))
+            time.sleep(0.3)  # a dozen retries: none may reach the journal
+        self.assertNotIn(LinkState.CONNECTED, rec.states)
+        fake.linked = True
+        self.assertTrue(rec.wait(lambda: rec.states[-1] is LinkState.CONNECTED))
+
+    def test_losing_the_link_while_connected_goes_offline(self):
+        fake, rec = FakeHeadset(), Recorder()
+        svc = self._service(fake, rec)
+        svc.start()
+        self.assertTrue(rec.wait(lambda: LinkState.CONNECTED in rec.states))
+        fake.linked = False  # pings keep working: only the battery read notices
+        self.assertTrue(rec.wait(lambda: rec.states[-1] is LinkState.HEADSET_OFF))
+        fake.linked = True
+        self.assertTrue(rec.wait(lambda: rec.states[-1] is LinkState.CONNECTED))
+
+    def test_other_probe_failures_are_logged_once(self):
+        fake, rec = FakeHeadset(), Recorder()
+        svc = self._service(fake, rec)
+        boom = service_mod.HidppDeviceError(2, 4, 0)  # INVALID_ARGUMENT: a real protocol problem
+        with mock.patch.object(Headset, "probe", side_effect=boom), \
+                self.assertLogs("openheadset.service", level="WARNING") as logs:
+            svc.start()
+            self.assertTrue(rec.wait(lambda: rec.states and rec.states[-1] is LinkState.HEADSET_OFF))
+            time.sleep(0.3)
+        self.assertEqual(len([r for r in logs.records if "probe failed" in r.getMessage()]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 

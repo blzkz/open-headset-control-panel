@@ -18,6 +18,11 @@ let headset = null; // connected Headset
 let estimator = null;
 let batteryTimer = null;
 let mixTimer = null;
+let batteryErrors = 0;
+// The receiver answers for a headset it cannot reach (off / out of range): pings still work,
+// the headset's own features return LOGITECH_INTERNAL.
+const noLink = (e) => e instanceof HidppError && !e.unreachable && e.code === 5;
+const LINK_LOST_AFTER = 3; // the ADC also answers like that for a moment while charging is switched
 let layout = new EqLayout(); // band layout of the connected headset's equalizer
 let online = false;
 let page = "eq";
@@ -588,13 +593,14 @@ async function pollBattery() {
   if (headset && online) {
     try {
       const r = await headset.readBattery();
+      batteryErrors = 0;
       if (r) {
         const b = r.percent !== undefined ? r : estimator.update(r.mv, r.charging, r.full);
         if (r.percent === undefined && estimator.transitionPending) next = 3000;
         renderBattery(b);
       }
     } catch (e) {
-      if (e instanceof HidppError && e.code === 5) next = 3000; // power switching: retry soon
+      if (noLink(e) && ++batteryErrors < LINK_LOST_AFTER) next = 3000; // power switching: retry soon
       else handleError(e);
     }
   } else if (headset) {
@@ -611,7 +617,7 @@ async function pollBattery() {
 }
 
 function handleError(e) {
-  if (e instanceof HidppTimeout || e?.unreachable || isTimeout(e)) {
+  if (e instanceof HidppTimeout || e?.unreachable || isTimeout(e) || noLink(e)) {
     setOnline(false, tr("Headset off"));
     return;
   }
@@ -680,7 +686,7 @@ async function start() {
   try {
     await bringOnline();
   } catch (e) {
-    if (e instanceof HidppTimeout || e?.unreachable || isTimeout(e)) setOnline(false, tr("Turn on your headset"));
+    if (e instanceof HidppTimeout || e?.unreachable || isTimeout(e) || noLink(e)) setOnline(false, tr("Turn on your headset"));
     else handleError(e);
   }
   pollBattery();
@@ -689,6 +695,7 @@ async function start() {
 
 async function bringOnline() {
   await headset.probe();
+  batteryErrors = 0;
   setOnline(true, "");
   renderDevice();
   applyProfileToDevice();

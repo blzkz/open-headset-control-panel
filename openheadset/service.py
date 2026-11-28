@@ -18,7 +18,7 @@ from .drivers.base import BatteryStatus, Cap, DriverError, ErrorCode
 from .drivers.session import DriverSession, find_driver_devices
 from .hidpp import FeatureId, HidppDeviceError, HidppError, HidppTimeout, TransportError
 from .hidpp.features import AdcBattery, EqualizerInfo, LevelReading, LightMode
-from .hidpp.protocol import Message
+from .hidpp.protocol import Hidpp20ErrorCode, Message
 from .models import BY_PID
 from .presets import EqLayout, default_freqs, fit_gains
 
@@ -41,6 +41,12 @@ CONTROLS: dict[str, tuple[Cap, str, type]] = {
 }
 # Momentary actions: sent when asked, never stored or re-applied on reconnect.
 ACTIONS = frozenset({"notification_sound", "eq_preset"})
+
+def _no_link(exc: Exception) -> bool:
+    """The receiver answered for a headset it cannot reach (switched off or out of range)."""
+    return (isinstance(exc, HidppDeviceError) and not exc.hidpp10
+            and exc.code == Hidpp20ErrorCode.LOGITECH_INTERNAL)
+
 
 class LinkState(Enum):
     NO_RECEIVER = "no_receiver"
@@ -101,6 +107,10 @@ class HeadsetService(threading.Thread):
     CABLE_INTERVAL = 3.0
     BATTERY_RETRY = 3.0  # seconds between reads while a plug/unplug is being confirmed
     CHATMIX_INTERVAL = 1.0
+    # A receiver without a radio link still answers pings but returns LOGITECH_INTERNAL for the
+    # headset's features. The ADC also does that briefly while charging power is switched, so
+    # only this many failed battery reads in a row mean the headset is gone.
+    LINK_LOST_AFTER = 3
     # A worn micro-USB plug makes the charger interface drop and re-enumerate
     # several times per second; only trust a state that stays put this long.
     CABLE_SETTLE = 12.0
@@ -131,6 +141,8 @@ class HeadsetService(threading.Thread):
         self._last_percent = -1
         self._chatmix: tuple[int, int, int] | None = None
         self._eq_layout: EqLayout | None = None
+        self._battery_errors = 0
+        self._probe_error: str | None = None  # last unexpected probe failure, logged once
 
     # -- public, thread-safe API --------------------------------------------------
     def set_sidetone(self, level: int) -> None:
@@ -285,7 +297,7 @@ class HeadsetService(threading.Thread):
                 self._estimator.reset()
                 self._set_state(LinkState.HEADSET_OFF)
             except HidppError as exc:
-                if getattr(exc, "device_unreachable", False):
+                if getattr(exc, "device_unreachable", False) or _no_link(exc):
                     self._online = False
                     self._set_state(LinkState.HEADSET_OFF)
                 else:
@@ -336,11 +348,18 @@ class HeadsetService(threading.Thread):
         try:
             hs.probe()
         except (HidppTimeout, HidppError) as exc:
-            if not isinstance(exc, HidppTimeout) and not getattr(exc, "device_unreachable", False):
-                log.warning("probe failed: %s", exc)
+            # Off / out of range is the normal idle state and is retried every few seconds:
+            # keep it out of the journal. Anything else is reported once, not on every retry.
+            if isinstance(exc, HidppTimeout) or getattr(exc, "device_unreachable", False) or _no_link(exc):
+                log.debug("headset not reachable: %s", exc)
+            elif str(exc) != self._probe_error:
+                self._probe_error = str(exc)
+                log.warning("probe failed: %s (retrying; identical failures are not logged again)", exc)
             self._set_state(LinkState.HEADSET_OFF)
             return False
         self._online = True
+        self._probe_error = None
+        self._battery_errors = 0
         if self._estimator.curve is not hs.spec.curve:
             self._estimator = BatteryEstimator(state_file=CACHE_DIR / f"battery-{hs.spec.key}.json",
                                                curve=hs.spec.curve)
@@ -425,10 +444,15 @@ class HeadsetService(threading.Thread):
         try:
             reading = hs.read_battery()
         except HidppDeviceError as exc:
-            # the ADC answers LOGITECH_INTERNAL while power is being switched: not an error
+            # the ADC answers LOGITECH_INTERNAL while power is being switched: not an error…
+            self._battery_errors += 1
+            if _no_link(exc) and self._battery_errors >= self.LINK_LOST_AFTER:
+                # …but when it keeps doing so the receiver has lost the headset
+                raise HidppTimeout("the receiver has no link with the headset") from exc
             log.debug("battery read skipped: %s", exc)
             self._battery_retry = True
             return
+        self._battery_errors = 0
         if reading is None:
             return
         if isinstance(reading, LevelReading):  # the device reports a percentage itself
