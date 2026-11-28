@@ -15,7 +15,9 @@ mkdir -p "$WORK" "$CACHE" dist
 auth=()
 [ -n "${GITHUB_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
 fetch() { curl -sfL --retry 4 --retry-delay 5 --retry-all-errors "$@"; }
-tool_url="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage"
+# A released appimagetool, not "continuous": a new check there once broke a build nobody had touched.
+TOOL_VERSION="${APPIMAGETOOL_VERSION:-1.9.1}"
+tool_url="https://github.com/AppImage/appimagetool/releases/download/$TOOL_VERSION/appimagetool-$ARCH.AppImage"
 if [ ! -f "$CACHE/python.AppImage" ]; then
     py_url="$(fetch "${auth[@]}" "https://api.github.com/repos/niess/python-appimage/releases/tags/python$PYVER" \
         | grep -o "https://[^\"]*manylinux_2_28_$ARCH.AppImage" | head -n1)" || true
@@ -51,11 +53,16 @@ rm -rf "$APPDIR"/usr/share/applications "$APPDIR"/usr/share/metainfo
 install -m755 packaging/appimage/AppRun "$APPDIR/AppRun"
 install -Dm644 packaging/open-headset.desktop "$APPDIR/open-headset.desktop"
 sed -i 's/^Exec=.*/Exec=open-headset/' "$APPDIR/open-headset.desktop"
-install -m644 openheadset/assets/icons/open-headset.svg "$APPDIR/open-headset.svg"
-ln -sf open-headset.svg "$APPDIR/.DirIcon"
+# .DirIcon must be a PNG (thumbnailers do not parse SVG); the SVG stays available to desktop integration tools
+install -m644 openheadset/assets/icons/open-headset.png "$APPDIR/open-headset.png"
+ln -sf open-headset.png "$APPDIR/.DirIcon"
+install -Dm644 openheadset/assets/icons/open-headset.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/open-headset.svg"
 install -Dm644 packaging/io.github.blzkz.OpenHeadsetControlPanel.metainfo.xml \
     "$APPDIR/usr/share/metainfo/io.github.blzkz.OpenHeadsetControlPanel.appdata.xml"
 sed -i "s/@VERSION@/$VERSION/" "$APPDIR/usr/share/metainfo/io.github.blzkz.OpenHeadsetControlPanel.appdata.xml"
+
+# the extracted Python tree has 0700 directories: an AppImage is run by users other than its packager
+chmod -R a+rX "$APPDIR"
 
 OUT="dist/Open_Headset_Control_Panel-$VERSION-$ARCH.AppImage"
 ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$CACHE/appimagetool.AppImage" --no-appstream "$APPDIR" "$OUT"
